@@ -7,4 +7,12 @@ echo "Installed: $HOME/.local/bin/opencode-auto"
 if ! command -v opencode-auto >/dev/null 2>&1; then
   echo 'Add to ~/.bashrc: export PATH="$HOME/.local/bin:$PATH"'
 fi
+
+"$HOME/.local/bin/opencode-auto" --scan || true
+if [ "${1:-}" = "--bootstrap" ]; then
+  "$HOME/.local/bin/opencode-auto" --bootstrap
+else
+  echo "Tip: run 'opencode-auto --bootstrap' to install missing side-source proxies (OmniRoute, LiteLLM, FreeLLMAPI)."
+  echo "Tip: run 'opencode-auto --login' once to store all free provider API keys in your encrypted local vault."
+fi
 "$HOME/.local/bin/opencode-auto" --refresh || true

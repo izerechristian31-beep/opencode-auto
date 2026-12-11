@@ -1,40 +1,62 @@
 #!/usr/bin/env python3
 """
-opencode-auto: Automatic free coding-model failover & OpenRouter sync for OpenCode.
+opencode-auto: Automatic free coding-model failover, side-source proxy pooling,
+laptop dependency bootstrap, and unified credential vault for OpenCode.
 
-Features:
-- Maintains a prioritized list of coding-capable free models from `opencode models`
-  and OpenRouter's live free models API (https://openrouter.ai/api/v1/models).
-- Automatically routes `openrouter/*` models through `ori opencode` when Ori is logged in.
-- Automatically rotates to the next coding model when OpenCode hits out-of-credits,
-  daily free-message limits, 402/429 rate limits, or provider errors.
-- Keeps ~/.config/opencode/opencode.json and ~/.opencode/opencode.json synced.
+Failover order:
+  1. Built-in OpenCode free coding models
+  2. Google Gemini / Gemma models (GOOGLE_API_KEY / GEMINI_API_KEY)
+  3. Live OpenRouter `:free` coding models (via `ori opencode` or OPENROUTER_API_KEY)
+  4. Side-source aggregators & free-tier endpoints:
+     - OmniRoute (http://127.0.0.1:20128/v1)
+     - FreeLLMAPI (http://127.0.0.1:3001/v1)
+     - LiteLLM Proxy (http://127.0.0.1:4000/v1)
+     - Direct vault free-tier providers (Groq, Cerebras, NVIDIA NIM, Hugging Face, GitHub Models)
 """
 
 from __future__ import annotations
 
 import argparse
+import base64
+import getpass
+import hashlib
+import hmac
 import json
 import os
 import re
+import secrets
 import shutil
+import socket
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Any
 
 CONFIG_DIR = Path.home() / ".config" / "opencode"
 STATE_DIR = Path.home() / ".local" / "state" / "opencode"
+SHARE_DIR = Path.home() / ".local" / "share" / "opencode-auto"
+BIN_DIR = Path.home() / ".local" / "bin"
+
 OPENCODE_CFG = CONFIG_DIR / "opencode.json"
 OPENCODE_DOT_CFG = Path.home() / ".opencode" / "opencode.json"
 MODELS_CACHE = CONFIG_DIR / "auto-models.json"
 COOLDOWN_FILE = STATE_DIR / "auto-cooldowns.json"
+VAULT_FILE = CONFIG_DIR / "vault.json"
+VAULT_KEY_FILE = CONFIG_DIR / "vault.key"
+LITELLM_CFG = CONFIG_DIR / "litellm_config.yaml"
+
+OMNIROUTE_DIR = SHARE_DIR / "omniroute"
+FREELLMAPI_DIR = SHARE_DIR / "freellmapi"
+PROXY_LOG_DIR = STATE_DIR / "proxy-logs"
+PROXY_PID_FILE = STATE_DIR / "proxies.json"
 
 OPENROUTER_MODELS_URL = "https://openrouter.ai/api/v1/models"
+ORI_RELEASE_URL = "https://github.com/OpenRouterLabs/ori-releases/releases/download/cli-0.18.5-eeae653/ori-linux-x64"
+FREELLMAPI_REPO = "https://github.com/tashfeenahmed/freellmapi.git"
 
-# Ordered coding-first free models built into OpenCode
 DEFAULT_OPENCODE_CODING_MODELS = [
     "opencode/deepseek-v4.1-flash-free",
     "opencode/flint-v1.1-free",
@@ -52,7 +74,85 @@ DEFAULT_OPENCODE_CODING_MODELS = [
     "google/gemma-4-26b-a4b-it",
 ]
 
-# Patterns indicating a model is out of credits / quota / rate-limited / unavailable
+SIDE_PROXY_SPECS: dict[str, dict[str, Any]] = {
+    "omniroute": {
+        "name": "OmniRoute",
+        "port": 20128,
+        "base_url": "http://127.0.0.1:20128/v1",
+        "key_name": "OMNIROUTE_API_KEY",
+        "default_key": "omniroute-local",
+        "models": ["omniroute/auto"],
+    },
+    "freellmapi": {
+        "name": "FreeLLMAPI",
+        "port": 3001,
+        "base_url": "http://127.0.0.1:3001/v1",
+        "key_name": "FREELLMAPI_API_KEY",
+        "default_key": "freellmapi-local",
+        "models": ["freellmapi/auto:smart", "freellmapi/auto"],
+    },
+    "litellm": {
+        "name": "LiteLLM",
+        "port": 4000,
+        "base_url": "http://127.0.0.1:4000/v1",
+        "key_name": "LITELLM_MASTER_KEY",
+        "default_key": "sk-opencode-auto-local",
+        "models": ["litellm/coding-auto"],
+    },
+}
+
+# Direct OpenAI-compatible side-source providers backed by unified vault keys
+DIRECT_SIDE_PROVIDERS: dict[str, dict[str, Any]] = {
+    "groq": {
+        "name": "Groq",
+        "env": "GROQ_API_KEY",
+        "base_url": "https://api.groq.com/openai/v1",
+        "litellm_prefix": "groq",
+        "models": ["llama-3.3-70b-versatile", "qwen-qwq-32b"],
+        "signup": "https://console.groq.com/keys",
+    },
+    "cerebras": {
+        "name": "Cerebras",
+        "env": "CEREBRAS_API_KEY",
+        "base_url": "https://api.cerebras.ai/v1",
+        "litellm_prefix": "cerebras",
+        "models": ["qwen-3-32b", "llama-3.3-70b"],
+        "signup": "https://cloud.cerebras.ai/",
+    },
+    "nvidia": {
+        "name": "NVIDIA NIM",
+        "env": "NVIDIA_API_KEY",
+        "base_url": "https://integrate.api.nvidia.com/v1",
+        "litellm_prefix": "nvidia_nim",
+        "models": ["qwen/qwen2.5-coder-32b-instruct", "deepseek-ai/deepseek-r1"],
+        "signup": "https://build.nvidia.com/",
+    },
+    "huggingface": {
+        "name": "Hugging Face",
+        "env": "HF_TOKEN",
+        "base_url": "https://router.huggingface.co/v1",
+        "litellm_prefix": "huggingface",
+        "models": ["Qwen/Qwen2.5-Coder-32B-Instruct"],
+        "signup": "https://huggingface.co/settings/tokens",
+    },
+    "mistral": {
+        "name": "Mistral",
+        "env": "MISTRAL_API_KEY",
+        "base_url": "https://api.mistral.ai/v1",
+        "litellm_prefix": "mistral",
+        "models": ["codestral-latest", "devstral-small-latest"],
+        "signup": "https://console.mistral.ai/api-keys/",
+    },
+    "github-models": {
+        "name": "GitHub Models",
+        "env": "GITHUB_MODELS_TOKEN",
+        "base_url": "https://models.github.ai/inference",
+        "litellm_prefix": "github",
+        "models": ["openai/gpt-4.1", "deepseek/DeepSeek-V3-0324"],
+        "signup": "https://github.com/settings/tokens",
+    },
+}
+
 FAILOVER_PATTERNS = [
     r"out of credits",
     r"insufficient[ _-]?credits",
@@ -75,6 +175,8 @@ FAILOVER_PATTERNS = [
     r"upgrade to opencode go",
     r"daily (?:message )?limit",
     r"message limit",
+    r"econnrefused",
+    r"connection refused",
 ]
 OPENCODE_POOL_RE = re.compile(r"used today'?s free messages|upgrade to opencode go", re.IGNORECASE)
 FAILOVER_RE = re.compile("|".join(FAILOVER_PATTERNS), re.IGNORECASE)
@@ -95,15 +197,115 @@ def load_json(path: Path, default: Any) -> Any:
     return default
 
 
-def save_json(path: Path, data: Any) -> None:
+def save_json(path: Path, data: Any, mode: int | None = None) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + ".tmp")
     tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    if mode is not None:
+        os.chmod(tmp, mode)
     tmp.replace(path)
 
 
+# ---------------------------------------------------------------------------
+# Unified Credential Vault (single sign-in across providers & side proxies)
+# ---------------------------------------------------------------------------
+
+def _derive_keystream(secret_bytes: bytes, nonce: bytes, length: int) -> bytes:
+    out = bytearray()
+    counter = 0
+    while len(out) < length:
+        block = hmac.new(
+            secret_bytes,
+            nonce + counter.to_bytes(4, "big"),
+            hashlib.sha256,
+        ).digest()
+        out.extend(block)
+        counter += 1
+    return bytes(out[:length])
+
+
+def _get_or_create_vault_key(passphrase: str | None = None) -> bytes:
+    if passphrase:
+        return hashlib.sha256(passphrase.encode("utf-8")).digest()
+    if VAULT_KEY_FILE.exists():
+        return base64.b64decode(VAULT_KEY_FILE.read_text(encoding="utf-8").strip())
+    VAULT_KEY_FILE.parent.mkdir(parents=True, exist_ok=True)
+    raw = secrets.token_bytes(32)
+    VAULT_KEY_FILE.write_text(base64.b64encode(raw).decode("ascii") + "\n", encoding="ascii")
+    os.chmod(VAULT_KEY_FILE, 0o600)
+    return raw
+
+
+def encrypt_vault(secrets_map: dict[str, str], passphrase: str | None = None) -> dict[str, Any]:
+    key = _get_or_create_vault_key(passphrase)
+    nonce = secrets.token_bytes(16)
+    plaintext = json.dumps(secrets_map, sort_keys=True).encode("utf-8")
+    stream = _derive_keystream(key, nonce, len(plaintext))
+    ciphertext = bytes(a ^ b for a, b in zip(plaintext, stream))
+    mac = hmac.new(key, nonce + ciphertext, hashlib.sha256).hexdigest()
+    return {
+        "version": 1,
+        "mode": "passphrase" if passphrase else "keyfile",
+        "nonce": base64.b64encode(nonce).decode("ascii"),
+        "ciphertext": base64.b64encode(ciphertext).decode("ascii"),
+        "hmac": mac,
+        "updated_at": int(time.time()),
+    }
+
+
+def decrypt_vault(envelope: dict[str, Any], passphrase: str | None = None) -> dict[str, str]:
+    if not envelope or "ciphertext" not in envelope:
+        return {}
+    key = _get_or_create_vault_key(passphrase)
+    nonce = base64.b64decode(envelope["nonce"])
+    ciphertext = base64.b64decode(envelope["ciphertext"])
+    expected_mac = hmac.new(key, nonce + ciphertext, hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(expected_mac, envelope.get("hmac", "")):
+        raise ValueError("Invalid vault key or passphrase")
+    stream = _derive_keystream(key, nonce, len(ciphertext))
+    plaintext = bytes(a ^ b for a, b in zip(ciphertext, stream))
+    data = json.loads(plaintext.decode("utf-8"))
+    return {str(k): str(v) for k, v in data.items() if v}
+
+
+def load_vault(passphrase: str | None = None) -> dict[str, str]:
+    env = load_json(VAULT_FILE, {})
+    if not env:
+        return {}
+    try:
+        return decrypt_vault(env, passphrase=passphrase)
+    except Exception:
+        return {}
+
+
+def save_vault(secrets_map: dict[str, str], passphrase: str | None = None) -> None:
+    cleaned = {k: v.strip() for k, v in secrets_map.items() if v and v.strip()}
+    envelope = encrypt_vault(cleaned, passphrase=passphrase)
+    save_json(VAULT_FILE, envelope, mode=0o600)
+
+
+def collect_existing_credentials(vault: dict[str, str] | None = None) -> dict[str, str]:
+    """Gather saved vault keys + already-present environment credentials (non-destructive)."""
+    merged = dict(vault if vault is not None else load_vault())
+    env_names = [
+        "OPENROUTER_API_KEY",
+        "GOOGLE_API_KEY",
+        "GEMINI_API_KEY",
+        "OMNIROUTE_API_KEY",
+        "FREELLMAPI_API_KEY",
+        "LITELLM_MASTER_KEY",
+        *[spec["env"] for spec in DIRECT_SIDE_PROVIDERS.values()],
+    ]
+    for name in env_names:
+        val = os.environ.get(name, "").strip()
+        if val and name not in merged:
+            merged[name] = val
+    return merged
+
+
 def has_openrouter_auth() -> bool:
-    if os.environ.get("OPENROUTER_API_KEY"):
+    creds = collect_existing_credentials()
+    if creds.get("OPENROUTER_API_KEY"):
         return True
     for p in [
         Path.home() / ".ori" / "credentials.json",
@@ -121,14 +323,334 @@ def has_openrouter_auth() -> bool:
     return False
 
 
+def sync_side_configs(creds: dict[str, str]) -> list[str]:
+    """Generate LiteLLM config + FreeLLMAPI env from unified credentials."""
+    written: list[str] = []
+
+    # 1. LiteLLM proxy config (yaml is JSON-compatible, valid YAML 1.2)
+    model_list: list[dict[str, Any]] = []
+    fallbacks: list[str] = []
+
+    g_key = creds.get("GEMINI_API_KEY") or creds.get("GOOGLE_API_KEY")
+    if g_key:
+        model_list.append({
+            "model_name": "coding-auto",
+            "litellm_params": {"model": "gemini/gemma-4-31b-it", "api_key": "os.environ/GEMINI_API_KEY"},
+        })
+
+    for pid, spec in DIRECT_SIDE_PROVIDERS.items():
+        if creds.get(spec["env"]):
+            for mid in spec["models"]:
+                model_list.append({
+                    "model_name": "coding-auto",
+                    "litellm_params": {
+                        "model": f"{spec['litellm_prefix']}/{mid}",
+                        "api_key": f"os.environ/{spec['env']}",
+                    },
+                })
+                fallbacks.append(f"{pid}/{mid}")
+
+    if creds.get("OPENROUTER_API_KEY"):
+        model_list.append({
+            "model_name": "coding-auto",
+            "litellm_params": {"model": "openrouter/recursive/flint-v1.1:free", "api_key": "os.environ/OPENROUTER_API_KEY"},
+        })
+
+    master_key = creds.get("LITELLM_MASTER_KEY") or SIDE_PROXY_SPECS["litellm"]["default_key"]
+    litellm_doc = {
+        "model_list": model_list or [
+            {"model_name": "coding-auto", "litellm_params": {"model": "openrouter/openrouter/free"}}
+        ],
+        "router_settings": {
+            "routing_strategy": "simple-shuffle",
+            "num_retries": 3,
+            "allowed_fails": 1,
+            "cooldown_time": 120,
+        },
+        "general_settings": {"master_key": master_key},
+    }
+    LITELLM_CFG.parent.mkdir(parents=True, exist_ok=True)
+    LITELLM_CFG.write_text(json.dumps(litellm_doc, indent=2) + "\n", encoding="utf-8")
+    os.chmod(LITELLM_CFG, 0o600)
+    written.append(str(LITELLM_CFG))
+
+    # 2. FreeLLMAPI .env + docker-compose.yml (if dir exists or created)
+    FREELLMAPI_DIR.mkdir(parents=True, exist_ok=True)
+    env_file = FREELLMAPI_DIR / ".env"
+    enc_key = secrets.token_hex(32)
+    if env_file.exists():
+        for line in env_file.read_text(encoding="utf-8", errors="ignore").splitlines():
+            if line.startswith("ENCRYPTION_KEY=") and len(line.split("=", 1)[1].strip()) >= 32:
+                enc_key = line.split("=", 1)[1].strip()
+                break
+    env_file.write_text(f"ENCRYPTION_KEY={enc_key}\nPORT=3001\nHOST_BIND=127.0.0.1\n", encoding="utf-8")
+    os.chmod(env_file, 0o600)
+    written.append(str(env_file))
+
+    return written
+
+
+def interactive_login(passphrase: str | None = None) -> int:
+    print("=== opencode-auto Unified Sign-In Vault ===")
+    creds = collect_existing_credentials()
+
+    # Check Ori OpenRouter status
+    if not has_openrouter_auth() and shutil.which("ori"):
+        ans = input("Ori is not signed in to OpenRouter yet. Run `ori login` now? [y/N]: ").strip().lower()
+        if ans == "y":
+            subprocess.call(["ori", "login"])
+
+    print("\nDetected existing credentials:")
+    print(f"  - OpenRouter (via ori or key): {'YES' if has_openrouter_auth() else 'no'}")
+    print(f"  - Google Gemini/Gemma env key: {'YES' if (creds.get('GOOGLE_API_KEY') or creds.get('GEMINI_API_KEY')) else 'no'}")
+    if shutil.which("gh"):
+        gh_ok = subprocess.run(["gh", "auth", "status"], capture_output=True).returncode == 0
+        print(f"  - GitHub CLI (`gh`): {'YES' if gh_ok else 'no'}")
+
+    print("\nEnter API keys once to store in your encrypted local vault (press Enter to keep existing/skip):")
+    prompts = [
+        ("OPENROUTER_API_KEY", "OpenRouter API key (optional if `ori login` used)", "https://openrouter.ai/settings/keys"),
+        ("GEMINI_API_KEY", "Google AI Studio key", "https://aistudio.google.com/apikey"),
+        ("GROQ_API_KEY", "Groq free API key", DIRECT_SIDE_PROVIDERS["groq"]["signup"]),
+        ("CEREBRAS_API_KEY", "Cerebras free API key", DIRECT_SIDE_PROVIDERS["cerebras"]["signup"]),
+        ("NVIDIA_API_KEY", "NVIDIA NIM free API key", DIRECT_SIDE_PROVIDERS["nvidia"]["signup"]),
+        ("HF_TOKEN", "Hugging Face token", DIRECT_SIDE_PROVIDERS["huggingface"]["signup"]),
+        ("MISTRAL_API_KEY", "Mistral API key", DIRECT_SIDE_PROVIDERS["mistral"]["signup"]),
+        ("GITHUB_MODELS_TOKEN", "GitHub Models PAT (needs models:read)", DIRECT_SIDE_PROVIDERS["github-models"]["signup"]),
+        ("OMNIROUTE_API_KEY", "OmniRoute local key (optional)", "http://127.0.0.1:20128"),
+        ("FREELLMAPI_API_KEY", "FreeLLMAPI unified key (optional)", "http://127.0.0.1:3001"),
+    ]
+    for env_key, label, url in prompts:
+        existing = bool(creds.get(env_key))
+        hint = "saved" if existing else f"get free key: {url}"
+        val = getpass.getpass(f"  {label} [{hint}]: ").strip()
+        if val:
+            creds[env_key] = val
+
+    save_vault(creds, passphrase=passphrase)
+    written = sync_side_configs(creds)
+    print(f"\nSaved encrypted vault: {VAULT_FILE} (key: {VAULT_KEY_FILE})")
+    for path in written:
+        print(f"Synced config: {path}")
+    refresh_models(include_openrouter_live=True)
+    print("Run `opencode-auto --list` to view your updated coding failover chain.")
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# Laptop Scanner & Dependency Bootstrapper
+# ---------------------------------------------------------------------------
+
+def is_port_open(port: int, host: str = "127.0.0.1", timeout: float = 0.5) -> bool:
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def find_omniroute_bin() -> str | None:
+    p = shutil.which("omniroute")
+    if p:
+        return p
+    local_bin = OMNIROUTE_DIR / "node_modules" / ".bin" / "omniroute"
+    if local_bin.is_file():
+        return str(local_bin)
+    return None
+
+
+def find_litellm_bin() -> str | None:
+    p = shutil.which("litellm")
+    if p:
+        return p
+    uv_bin = Path.home() / ".local" / "bin" / "litellm"
+    if uv_bin.is_file():
+        return str(uv_bin)
+    return None
+
+
+def scan_laptop() -> dict[str, Any]:
+    docker_bin = shutil.which("docker")
+    docker_running = False
+    if docker_bin:
+        docker_running = subprocess.run(["docker", "info"], capture_output=True, timeout=5).returncode == 0
+
+    return {
+        "opencode": shutil.which("opencode"),
+        "ori": shutil.which("ori"),
+        "python3": shutil.which("python3"),
+        "node": shutil.which("node"),
+        "npm": shutil.which("npm"),
+        "uv": shutil.which("uv"),
+        "git": shutil.which("git"),
+        "gh": shutil.which("gh"),
+        "docker": docker_bin,
+        "docker_running": docker_running,
+        "omniroute_bin": find_omniroute_bin(),
+        "litellm_bin": find_litellm_bin(),
+        "freellmapi_dir": str(FREELLMAPI_DIR) if (FREELLMAPI_DIR / "docker-compose.yml").exists() or (FREELLMAPI_DIR / "package.json").exists() else None,
+        "running_proxies": {
+            name: is_port_open(spec["port"])
+            for name, spec in SIDE_PROXY_SPECS.items()
+        },
+    }
+
+
+def print_scan_report() -> dict[str, Any]:
+    report = scan_laptop()
+    print("=== Laptop Dependency & Side-Source Scan ===")
+    for key in ("opencode", "ori", "python3", "node", "npm", "uv", "git", "gh", "docker"):
+        val = report[key]
+        print(f"  {key:12s}: {'OK (' + val + ')' if val else 'MISSING'}")
+    print(f"  {'docker_up':12s}: {'YES' if report['docker_running'] else 'NO (Docker daemon unavailable)'}")
+    print("\nSide-Source Proxies:")
+    print(f"  {'OmniRoute':12s}: {'installed (' + report['omniroute_bin'] + ')' if report['omniroute_bin'] else 'NOT installed'} | port 20128: {'UP' if report['running_proxies']['omniroute'] else 'stopped'}")
+    print(f"  {'LiteLLM':12s}: {'installed (' + report['litellm_bin'] + ')' if report['litellm_bin'] else 'NOT installed'} | port 4000: {'UP' if report['running_proxies']['litellm'] else 'stopped'}")
+    print(f"  {'FreeLLMAPI':12s}: {'cloned (' + report['freellmapi_dir'] + ')' if report['freellmapi_dir'] else 'NOT cloned'} | port 3001: {'UP' if report['running_proxies']['freellmapi'] else 'stopped'}")
+    return report
+
+
+def bootstrap_laptop() -> int:
+    report = print_scan_report()
+    BIN_DIR.mkdir(parents=True, exist_ok=True)
+    SHARE_DIR.mkdir(parents=True, exist_ok=True)
+    print("\n=== Bootstrapping Missing Side Sources ===")
+
+    # 1. Ori CLI
+    if not report["ori"]:
+        print("[bootstrap] Downloading Ori CLI...")
+        tmp_ori = Path("/tmp/ori-linux-x64")
+        try:
+            urllib.request.urlretrieve(ORI_RELEASE_URL, tmp_ori)
+            os.chmod(tmp_ori, 0o755)
+            shutil.move(str(tmp_ori), str(BIN_DIR / "ori"))
+            print(f"[bootstrap] Installed Ori -> {BIN_DIR / 'ori'}")
+        except Exception as exc:
+            print(f"[bootstrap] Ori download failed: {exc}", file=sys.stderr)
+
+    # 2. OmniRoute via npm local prefix (no sudo needed)
+    if not report["omniroute_bin"]:
+        if report["npm"]:
+            print(f"[bootstrap] Installing OmniRoute into {OMNIROUTE_DIR}...")
+            OMNIROUTE_DIR.mkdir(parents=True, exist_ok=True)
+            rc = subprocess.call(["npm", "install", "--prefix", str(OMNIROUTE_DIR), "omniroute"])
+            target = OMNIROUTE_DIR / "node_modules" / ".bin" / "omniroute"
+            if rc == 0 and target.exists():
+                link = BIN_DIR / "omniroute"
+                if link.exists() or link.is_symlink():
+                    link.unlink()
+                link.symlink_to(target)
+                print(f"[bootstrap] Installed OmniRoute -> {link}")
+        else:
+            print("[bootstrap] Skipping OmniRoute: `npm` is missing.", file=sys.stderr)
+
+    # 3. LiteLLM Proxy via uv or pipx
+    if not report["litellm_bin"]:
+        if report["uv"]:
+            print("[bootstrap] Installing LiteLLM Proxy via `uv tool install litellm[proxy]`...")
+            subprocess.call(["uv", "tool", "install", "litellm[proxy]"])
+        elif shutil.which("pipx"):
+            print("[bootstrap] Installing LiteLLM Proxy via `pipx`...")
+            subprocess.call(["pipx", "install", "litellm[proxy]"])
+        else:
+            print("[bootstrap] Skipping LiteLLM: neither `uv` nor `pipx` found.", file=sys.stderr)
+
+    # 4. FreeLLMAPI repo + .env setup (plus Docker pull if Docker is running)
+    if not report["freellmapi_dir"] and report["git"]:
+        print(f"[bootstrap] Cloning FreeLLMAPI -> {FREELLMAPI_DIR}...")
+        if FREELLMAPI_DIR.exists():
+            shutil.rmtree(FREELLMAPI_DIR, ignore_errors=True)
+        subprocess.call(["git", "clone", "--depth", "1", FREELLMAPI_REPO, str(FREELLMAPI_DIR)])
+
+    creds = collect_existing_credentials()
+    sync_side_configs(creds)
+
+    if report["docker_running"] and (FREELLMAPI_DIR / "docker-compose.yml").exists():
+        print("[bootstrap] Docker is running -> pulling FreeLLMAPI image...")
+        subprocess.call(["docker", "compose", "-f", str(FREELLMAPI_DIR / "docker-compose.yml"), "pull"])
+    elif not report["docker_running"]:
+        print("[bootstrap] Note: Docker daemon is not running on this machine; FreeLLMAPI Docker container skipped (LiteLLM + OmniRoute run natively without Docker).")
+
+    print("\nBootstrap complete. Run `opencode-auto --scan` to verify.")
+    return 0
+
+
+def start_proxies(which: str = "all") -> int:
+    creds = collect_existing_credentials()
+    sync_side_configs(creds)
+    PROXY_LOG_DIR.mkdir(parents=True, exist_ok=True)
+    pids = load_json(PROXY_PID_FILE, {})
+    env = os.environ.copy()
+    env.update(creds)
+
+    targets = list(SIDE_PROXY_SPECS.keys()) if which == "all" else [which]
+    for name in targets:
+        spec = SIDE_PROXY_SPECS[name]
+        if is_port_open(spec["port"]):
+            print(f"[proxy] {spec['name']} already running on 127.0.0.1:{spec['port']}")
+            continue
+
+        if name == "omniroute":
+            ob = find_omniroute_bin()
+            if not ob:
+                print("[proxy] OmniRoute not installed (run `opencode-auto --bootstrap`).", file=sys.stderr)
+                continue
+            log_f = open(PROXY_LOG_DIR / "omniroute.log", "ab")
+            proc = subprocess.Popen([ob], stdout=log_f, stderr=subprocess.STDOUT, env=env, start_new_session=True)
+            pids["omniroute"] = proc.pid
+            print(f"[proxy] Started OmniRoute (pid={proc.pid}, port={spec['port']})")
+
+        elif name == "litellm":
+            lb = find_litellm_bin()
+            if not lb:
+                print("[proxy] LiteLLM not installed (run `opencode-auto --bootstrap`).", file=sys.stderr)
+                continue
+            log_f = open(PROXY_LOG_DIR / "litellm.log", "ab")
+            proc = subprocess.Popen(
+                [lb, "--config", str(LITELLM_CFG), "--host", "127.0.0.1", "--port", str(spec["port"])],
+                stdout=log_f,
+                stderr=subprocess.STDOUT,
+                env=env,
+                start_new_session=True,
+            )
+            pids["litellm"] = proc.pid
+            print(f"[proxy] Started LiteLLM (pid={proc.pid}, port={spec['port']})")
+
+        elif name == "freellmapi":
+            if shutil.which("docker") and subprocess.run(["docker", "info"], capture_output=True).returncode == 0 and (FREELLMAPI_DIR / "docker-compose.yml").exists():
+                subprocess.call(["docker", "compose", "-f", str(FREELLMAPI_DIR / "docker-compose.yml"), "up", "-d"])
+                print(f"[proxy] Started FreeLLMAPI via Docker (port={spec['port']})")
+            else:
+                print("[proxy] FreeLLMAPI Docker daemon unavailable on this host; skipping.", file=sys.stderr)
+
+    save_json(PROXY_PID_FILE, pids)
+    return 0
+
+
+def stop_proxies() -> int:
+    pids = load_json(PROXY_PID_FILE, {})
+    for name, pid in list(pids.items()):
+        try:
+            os.kill(int(pid), 15)
+            print(f"[proxy] Stopped {name} (pid={pid})")
+        except ProcessLookupError:
+            pass
+        except Exception as exc:
+            print(f"[proxy] Failed stopping {name}: {exc}", file=sys.stderr)
+    if shutil.which("docker") and (FREELLMAPI_DIR / "docker-compose.yml").exists():
+        if subprocess.run(["docker", "info"], capture_output=True).returncode == 0:
+            subprocess.call(["docker", "compose", "-f", str(FREELLMAPI_DIR / "docker-compose.yml"), "down"])
+    save_json(PROXY_PID_FILE, {})
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# Model Discovery, Ranking & Side-Source Provider Routing
+# ---------------------------------------------------------------------------
+
 def get_opencode_models() -> list[str]:
     try:
-        proc = subprocess.run(
-            ["opencode", "models"],
-            capture_output=True,
-            text=True,
-            timeout=15,
-        )
+        proc = subprocess.run(["opencode", "models"], capture_output=True, text=True, timeout=15)
         if proc.returncode == 0:
             return [line.strip() for line in proc.stdout.splitlines() if "/" in line]
     except Exception:
@@ -137,10 +659,7 @@ def get_opencode_models() -> list[str]:
 
 
 def fetch_openrouter_free_coding_models(timeout: int = 15) -> list[dict[str, Any]]:
-    req = urllib.request.Request(
-        OPENROUTER_MODELS_URL,
-        headers={"User-Agent": "opencode-auto/1.0"},
-    )
+    req = urllib.request.Request(OPENROUTER_MODELS_URL, headers={"User-Agent": "opencode-auto/1.0"})
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         payload = json.loads(resp.read().decode("utf-8"))
 
@@ -166,7 +685,7 @@ def fetch_openrouter_free_coding_models(timeout: int = 15) -> list[dict[str, Any
         if "ultra" in mid or "550b" in mid or "31b" in mid:
             score += 20
         if mid == "openrouter/free":
-            score += 10  # fallback free router at end of OpenRouter list
+            score += 10
         ctx = int(m.get("context_length") or 0)
         score += min(ctx // 50000, 20)
 
@@ -174,6 +693,29 @@ def fetch_openrouter_free_coding_models(timeout: int = 15) -> list[dict[str, Any
 
     ranked.sort(key=lambda item: (-item[0], item[1]))
     return [item[2] for item in ranked]
+
+
+def get_side_source_models(creds: dict[str, str] | None = None) -> list[str]:
+    """Collect active side-source models from running proxies and saved vault providers."""
+    creds = creds if creds is not None else collect_existing_credentials()
+    side: list[str] = []
+
+    # 1. Running local aggregator proxies (OmniRoute, FreeLLMAPI, LiteLLM)
+    for name, spec in SIDE_PROXY_SPECS.items():
+        if is_port_open(spec["port"]):
+            for m in spec["models"]:
+                if m not in side:
+                    side.append(m)
+
+    # 2. Direct free-tier providers with saved credentials in the unified vault
+    for pid, spec in DIRECT_SIDE_PROVIDERS.items():
+        if creds.get(spec["env"]):
+            for mid in spec["models"]:
+                full_id = f"{pid}/{mid}"
+                if full_id not in side:
+                    side.append(full_id)
+
+    return side
 
 
 def refresh_models(include_openrouter_live: bool = True) -> dict[str, Any]:
@@ -192,12 +734,17 @@ def refresh_models(include_openrouter_live: bool = True) -> dict[str, Any]:
         except Exception as exc:
             or_error = str(exc)
 
+    creds = collect_existing_credentials()
     combined = list(ordered_local)
-    or_ids = [m["id"] for m in or_models]
     if has_openrouter_auth():
-        for mid in or_ids:
-            if mid not in combined:
-                combined.append(mid)
+        for m in or_models:
+            if m["id"] not in combined:
+                combined.append(m["id"])
+
+    side_models = get_side_source_models(creds)
+    for m in side_models:
+        if m not in combined:
+            combined.append(m)
 
     cache = {
         "updated_at": int(time.time()),
@@ -205,6 +752,7 @@ def refresh_models(include_openrouter_live: bool = True) -> dict[str, Any]:
         "models": combined,
         "opencode_coding_models": ordered_local,
         "openrouter_free_models": or_models,
+        "side_source_models": side_models,
         "openrouter_fetch_error": or_error,
     }
     save_json(MODELS_CACHE, cache)
@@ -216,7 +764,12 @@ def get_model_chain(force_refresh: bool = False) -> list[str]:
     age = time.time() - float(cache.get("updated_at", 0))
     if force_refresh or not cache.get("models") or age > 6 * 3600:
         cache = refresh_models(include_openrouter_live=True)
-    return list(cache.get("models") or DEFAULT_OPENCODE_CODING_MODELS)
+    chain = list(cache.get("models") or DEFAULT_OPENCODE_CODING_MODELS)
+    # Dynamically include any newly started side-source proxy even if cache is fresh
+    for m in get_side_source_models():
+        if m not in chain:
+            chain.append(m)
+    return chain
 
 
 def load_cooldowns() -> dict[str, float]:
@@ -245,6 +798,52 @@ def pick_available_models(chain: list[str], start_after: str | None = None) -> l
     if not ready:
         ready = sorted(ordered, key=lambda m: cd.get(m, 0))
     return ready
+
+
+def is_side_source_model(model: str) -> bool:
+    prefix = model.split("/", 1)[0]
+    return prefix in SIDE_PROXY_SPECS or prefix in DIRECT_SIDE_PROVIDERS
+
+
+def build_side_provider_config(model: str, creds: dict[str, str] | None = None) -> dict[str, Any] | None:
+    """Return OPENCODE_CONFIG_CONTENT provider override for side-source models."""
+    if "/" not in model:
+        return None
+    prefix, raw_id = model.split("/", 1)
+    creds = creds if creds is not None else collect_existing_credentials()
+
+    if prefix in SIDE_PROXY_SPECS:
+        spec = SIDE_PROXY_SPECS[prefix]
+        api_key = creds.get(spec["key_name"]) or spec["default_key"]
+        return {
+            "model": model,
+            "provider": {
+                prefix: {
+                    "npm": "@ai-sdk/openai-compatible",
+                    "name": spec["name"],
+                    "options": {"baseURL": spec["base_url"], "apiKey": api_key},
+                    "models": {raw_id: {"name": raw_id}},
+                }
+            },
+        }
+
+    if prefix in DIRECT_SIDE_PROVIDERS:
+        spec = DIRECT_SIDE_PROVIDERS[prefix]
+        api_key = creds.get(spec["env"], "")
+        if not api_key:
+            return None
+        return {
+            "model": model,
+            "provider": {
+                prefix: {
+                    "npm": "@ai-sdk/openai-compatible",
+                    "name": spec["name"],
+                    "options": {"baseURL": spec["base_url"], "apiKey": api_key},
+                    "models": {raw_id: {"name": raw_id}},
+                }
+            },
+        }
+    return None
 
 
 def set_opencode_default_model(model: str) -> None:
@@ -276,7 +875,10 @@ def build_run_cmd(model: str, extra_flags: list[str], prompt_args: list[str]) ->
     if model.startswith("openrouter/") and shutil.which("ori") and not os.environ.get("OPENROUTER_API_KEY"):
         raw_model = model[len("openrouter/"):]
         return ["ori", "opencode", "--model", raw_model, "run", *extra_flags, *prompt_args]
-    return ["opencode", "run", "-m", model, *extra_flags, *prompt_args]
+    args = ["opencode", "run", "-m", model, *extra_flags]
+    if is_side_source_model(model) and "--standalone" not in args:
+        args.append("--standalone")
+    return [*args, *prompt_args]
 
 
 def build_tui_cmd(model: str, opencode_args: list[str]) -> list[str]:
@@ -289,9 +891,16 @@ def build_tui_cmd(model: str, opencode_args: list[str]) -> list[str]:
     return ["opencode", *args]
 
 
-def build_tui_env(model: str) -> dict[str, str]:
+def build_runtime_env(model: str, creds: dict[str, str] | None = None) -> dict[str, str]:
+    creds = creds if creds is not None else collect_existing_credentials()
     env = os.environ.copy()
-    if not model.startswith("openrouter/"):
+    for k, v in creds.items():
+        if v and k not in env:
+            env[k] = v
+    side_cfg = build_side_provider_config(model, creds)
+    if side_cfg is not None:
+        env["OPENCODE_CONFIG_CONTENT"] = json.dumps(side_cfg)
+    elif not model.startswith("openrouter/"):
         env["OPENCODE_CONFIG_CONTENT"] = json.dumps({"model": model})
     return env
 
@@ -299,6 +908,7 @@ def build_tui_env(model: str) -> dict[str, str]:
 def run_prompt_with_failover(prompt_args: list[str], extra_flags: list[str], cooldown_sec: int) -> int:
     chain = get_model_chain()
     current = get_opencode_default_model()
+    creds = collect_existing_credentials()
     tried: set[str] = set()
     i = 0
 
@@ -322,6 +932,7 @@ def run_prompt_with_failover(prompt_args: list[str], extra_flags: list[str], coo
             stderr=subprocess.STDOUT,
             text=True,
             bufsize=1,
+            env=build_runtime_env(model, creds),
         )
         assert proc.stdout is not None
         for line in proc.stdout:
@@ -344,7 +955,7 @@ def run_prompt_with_failover(prompt_args: list[str], extra_flags: list[str], coo
                 for cm in chain:
                     if cm.startswith("opencode/"):
                         mark_cooldown(cm, seconds=max(cooldown_sec, 43200))
-                print("[opencode-auto] OpenCode daily free pool exhausted -> jumping to OpenRouter / Google models.", file=sys.stderr)
+                print("[opencode-auto] OpenCode daily free pool exhausted -> jumping to OpenRouter / Google / Side Sources.", file=sys.stderr)
             else:
                 mark_cooldown(model, seconds=cooldown_sec)
             continue
@@ -364,8 +975,8 @@ def run_prompt_with_failover(prompt_args: list[str], extra_flags: list[str], coo
 
 
 def launch_tui_with_auto_rotate(opencode_args: list[str], cooldown_sec: int) -> int:
-    """Launch interactive OpenCode; if it exits after a credit/quota error, rotate model and continue."""
     chain = get_model_chain()
+    creds = collect_existing_credentials()
     tried: set[str] = set()
     args = list(opencode_args)
 
@@ -379,7 +990,7 @@ def launch_tui_with_auto_rotate(opencode_args: list[str], cooldown_sec: int) -> 
         set_opencode_default_model(model)
         print(f"[opencode-auto] Active coding model: {model}", file=sys.stderr)
         start_ts = time.time()
-        rc = subprocess.call(build_tui_cmd(model, args), env=build_tui_env(model))
+        rc = subprocess.call(build_tui_cmd(model, args), env=build_runtime_env(model, creds))
 
         log_dir = Path.home() / ".local" / "share" / "opencode" / "log"
         hit_limit = False
@@ -409,10 +1020,15 @@ def launch_tui_with_auto_rotate(opencode_args: list[str], cooldown_sec: int) -> 
 def main() -> int:
     parser = argparse.ArgumentParser(
         prog="opencode-auto",
-        description="Auto-switch OpenCode between free coding models when credits/quotas run out.",
+        description="Auto-switch OpenCode across OpenRouter, Google, OmniRoute, FreeLLMAPI, and LiteLLM.",
     )
-    parser.add_argument("--refresh", action="store_true", help="Refresh free coding models from OpenRouter & OpenCode")
-    parser.add_argument("--list", action="store_true", help="List coding model chain, OpenRouter free models, and cooldowns")
+    parser.add_argument("--scan", action="store_true", help="Scan laptop for required runtimes & side-source proxies")
+    parser.add_argument("--bootstrap", action="store_true", help="Install missing side-source proxies (OmniRoute, LiteLLM, FreeLLMAPI, Ori)")
+    parser.add_argument("--login", action="store_true", help="One-pass login & encrypted vault setup for all providers")
+    parser.add_argument("--start-proxies", action="store_true", help="Start installed local side-source proxies in background")
+    parser.add_argument("--stop-proxies", action="store_true", help="Stop background side-source proxies")
+    parser.add_argument("--refresh", action="store_true", help="Refresh coding models from OpenRouter, OpenCode & side sources")
+    parser.add_argument("--list", action="store_true", help="List coding failover chain, side sources, and cooldowns")
     parser.add_argument("--next", action="store_true", help="Mark current default model on cooldown and switch to next coding model")
     parser.add_argument("--sync", action="store_true", help="Set OpenCode config to top healthy coding model")
     parser.add_argument("--reset", action="store_true", help="Clear all model cooldowns")
@@ -422,6 +1038,24 @@ def main() -> int:
     parser.add_argument("--cooldown", type=int, default=3600, help="Cooldown seconds for exhausted models (default: 3600)")
     parser.add_argument("prompt", nargs="*", help="Prompt to run with automatic coding-model failover")
     args, unknown = parser.parse_known_args()
+
+    if args.scan:
+        print_scan_report()
+        return 0
+
+    if args.bootstrap:
+        return bootstrap_laptop()
+
+    if args.login:
+        return interactive_login()
+
+    if args.start_proxies:
+        rc = start_proxies("all")
+        refresh_models(include_openrouter_live=True)
+        return rc
+
+    if args.stop_proxies:
+        return stop_proxies()
 
     if not shutil.which("opencode"):
         print("ERROR: `opencode` binary not found on PATH.", file=sys.stderr)
@@ -433,10 +1067,11 @@ def main() -> int:
 
     if args.refresh:
         cache = refresh_models(include_openrouter_live=True)
-        print(f"Refreshed {len(cache['opencode_coding_models'])} OpenCode coding models and "
-              f"{len(cache['openrouter_free_models'])} OpenRouter free models.")
-        if not cache["openrouter_auth_detected"]:
-            print("Note: Set OPENROUTER_API_KEY (or run `ori login`) to activate openrouter/* models.")
+        print(
+            f"Refreshed {len(cache['opencode_coding_models'])} OpenCode, "
+            f"{len(cache['openrouter_free_models'])} OpenRouter free, and "
+            f"{len(cache.get('side_source_models') or [])} side-source models."
+        )
 
     chain = get_model_chain()
 
@@ -460,8 +1095,13 @@ def main() -> int:
         cd = load_cooldowns()
         now = time.time()
         cur = get_opencode_default_model()
+        creds = collect_existing_credentials()
         print(f"Active OpenCode default ({OPENCODE_DOT_CFG}): {cur or '(unset)'}")
-        print(f"OpenRouter auth detected: {has_openrouter_auth()}")
+        print(f"OpenRouter auth detected: {has_openrouter_auth()} | Vault keys stored: {len(creds)}")
+        print("Side-Source Proxies:")
+        for name, spec in SIDE_PROXY_SPECS.items():
+            status = "UP" if is_port_open(spec["port"]) else "stopped"
+            print(f"  - {spec['name']:10s} ({spec['base_url']}): {status}")
         print("\nActive Coding Failover Chain:")
         for idx, m in enumerate(chain, 1):
             rem = int(cd[m] - now) if m in cd else 0

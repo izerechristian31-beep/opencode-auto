@@ -1,50 +1,40 @@
 # opencode-auto
 
-Automatic coding-model failover and OpenRouter free-model switcher for **OpenCode**.
+Automatic coding-model failover, multi-proxy **side sources** (**OmniRoute**, **LiteLLM**, **FreeLLMAPI**, and direct free-tier providers), laptop dependency bootstrapper, and encrypted single-pass credential vault for **OpenCode**.
 
-When OpenCode runs out of credits, hits its daily free message limit (`"You've used today's free messages"` / `"Upgrade to OpenCode Go"`), or encounters `402` / `429` rate limits, `opencode-auto` automatically puts the exhausted model (or shared pool) on cooldown and switches to the next healthy coding model across:
+## Failover Chain
+When a provider hits out-of-credits, OpenCode's daily free message limit (`"You've used today's free messages"` / `"Upgrade to OpenCode Go"`), or `402` / `429` rate limits, `opencode-auto` puts the exhausted model (or pool) on cooldown and rotates cleanly across:
 1. Built-in OpenCode free coding models (`opencode/deepseek-v4.1-flash-free`, `opencode/flint-v1.1-free`, `opencode/mimo-v2.6-flash-free`, `opencode/big-pickle`, etc.)
-2. Google Gemini/Gemma models (`google/gemma-4-31b-it`, `google/gemma-4-26b-a4b-it`)
-3. Live OpenRouter `:free` coding models (`openrouter/recursive/flint-v1.1:free`, `openrouter/nvidia/nemotron-3-ultra-550b-a55b:free`, `openrouter/google/gemma-4-31b-it:free`, `openrouter/openrouter/free`, etc.) routed automatically via `ori opencode`.
+2. Google Gemini / Gemma (`google/gemma-4-31b-it`, `google/gemma-4-26b-a4b-it`)
+3. Live OpenRouter `:free` coding models (via `ori opencode` or `OPENROUTER_API_KEY`)
+4. **Side Sources** (activated automatically when running or saved in the vault):
+   - **OmniRoute** (`http://127.0.0.1:20128/v1`)
+   - **FreeLLMAPI** (`http://127.0.0.1:3001/v1`, via Docker where supported)
+   - **LiteLLM Proxy** (`http://127.0.0.1:4000/v1`, auto-generated `litellm_config.yaml` pooling all saved keys)
+   - **Direct free-tier APIs** (Groq, Cerebras, NVIDIA NIM, Hugging Face, Mistral, GitHub Models)
 
-## Requirements
-- Python 3.10+
-- `opencode` installed (`~/.opencode/bin/opencode`)
-- Optional (for `:free` OpenRouter models): `ori` installed and signed in with `ori login` (or `OPENROUTER_API_KEY` exported)
-
-## Install
+## Install & Bootstrap Laptop Dependencies
 ```bash
-./install.sh
+git clone https://github.com/izerechristian31-beep/opencode-auto.git
+cd opencode-auto
+./install.sh --bootstrap
 ```
+- `--scan` checks your laptop for `opencode`, `ori`, `node`/`npm`, `uv`, `docker`, `omniroute`, `litellm`, and `freellmapi`.
+- `--bootstrap` automatically installs missing tools your system supports (`omniroute` via local `npm`, `litellm[proxy]` via `uv`, `freellmapi` repo + `.env`, and `ori` binary).
 
-## How to Use
-- **Run a coding prompt with automatic failover:**
-  ```bash
-  opencode-auto "fix the bug in app.py"
-  ```
-- **Launch interactive OpenCode TUI with automatic model rotation:**
-  ```bash
-  opencode-auto --tui
-  ```
-- **Check active model, failover chain, and cooldown timers:**
-  ```bash
-  opencode-auto --list
-  ```
-- **Refresh live free coding models from OpenRouter API + `opencode models`:**
-  ```bash
-  opencode-auto --refresh
-  ```
-- **Manually skip to the next healthy coding model:**
-  ```bash
-  opencode-auto --next
-  ```
-- **Reset all cooldown timers:**
-  ```bash
-  opencode-auto --reset
-  ```
+## One-Pass Credential Vault (Sign In Once)
+```bash
+opencode-auto --login
+```
+This imports existing logins (`ori`, `GOOGLE_API_KEY`/`GEMINI_API_KEY`, `gh`) and lets you save free provider keys once in an owner-only encrypted local vault (`~/.config/opencode/vault.json` + `~/.config/opencode/vault.key`), automatically syncing `litellm_config.yaml` and FreeLLMAPI `.env` so you never have to re-sign in.
 
-## How It Works
-- Fetches free models from `https://openrouter.ai/api/v1/models` (`prompt == 0` and `completion == 0`), filters out non-coding media models, and ranks coding-capable models first.
-- Syncs the active healthy model to both `~/.config/opencode/opencode.json` and `~/.opencode/opencode.json`, and calls `opencode reload` so the background service stays in sync.
-- Routes `openrouter/*` models through `ori opencode --model <id>` automatically when Ori credentials are present.
-- Stores the cached model list in `~/.config/opencode/auto-models.json` and cooldown timers in `~/.local/state/opencode/auto-cooldowns.json`.
+*(Note: You still generate your own free API keys once from each provider's dashboard; `opencode-auto` stores them together and syncs all proxies/providers automatically.)*
+
+## Daily Usage
+```bash
+opencode-auto --start-proxies            # Optional: start OmniRoute / LiteLLM / FreeLLMAPI
+opencode-auto --refresh                  # Refresh live OpenRouter & side-source models
+opencode-auto --list                     # Inspect failover chain, proxies & cooldowns
+opencode-auto --tui                      # Launch OpenCode TUI with auto-rotation
+opencode-auto "fix the bug in app.py"    # Run prompt with automatic failover
+```
