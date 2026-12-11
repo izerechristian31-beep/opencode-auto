@@ -1,0 +1,494 @@
+#!/usr/bin/env python3
+"""
+opencode-auto: Automatic free coding-model failover & OpenRouter sync for OpenCode.
+
+Features:
+- Maintains a prioritized list of coding-capable free models from `opencode models`
+  and OpenRouter's live free models API (https://openrouter.ai/api/v1/models).
+- Automatically routes `openrouter/*` models through `ori opencode` when Ori is logged in.
+- Automatically rotates to the next coding model when OpenCode hits out-of-credits,
+  daily free-message limits, 402/429 rate limits, or provider errors.
+- Keeps ~/.config/opencode/opencode.json and ~/.opencode/opencode.json synced.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+CONFIG_DIR = Path.home() / ".config" / "opencode"
+STATE_DIR = Path.home() / ".local" / "state" / "opencode"
+OPENCODE_CFG = CONFIG_DIR / "opencode.json"
+OPENCODE_DOT_CFG = Path.home() / ".opencode" / "opencode.json"
+MODELS_CACHE = CONFIG_DIR / "auto-models.json"
+COOLDOWN_FILE = STATE_DIR / "auto-cooldowns.json"
+
+OPENROUTER_MODELS_URL = "https://openrouter.ai/api/v1/models"
+
+# Ordered coding-first free models built into OpenCode
+DEFAULT_OPENCODE_CODING_MODELS = [
+    "opencode/deepseek-v4.1-flash-free",
+    "opencode/flint-v1.1-free",
+    "opencode/mimo-v2.6-flash-free",
+    "opencode/big-pickle",
+    "opencode/nemotron-3.5-super-vl-free",
+    "opencode/nemotron-3.5-lightning-free",
+    "opencode/muse-ember-1.1-free",
+    "opencode/subq-savant-1.4-free",
+    "opencode/hy4-flash-free",
+    "opencode/iceman-free",
+    "opencode/seaglass-alpha-free",
+    "opencode/tidepool-alpha-free",
+    "google/gemma-4-31b-it",
+    "google/gemma-4-26b-a4b-it",
+]
+
+# Patterns indicating a model is out of credits / quota / rate-limited / unavailable
+FAILOVER_PATTERNS = [
+    r"out of credits",
+    r"insufficient[ _-]?credits",
+    r"insufficient[ _-]?quota",
+    r"credit[s]? (?:exhausted|exceeded|limit|balance)",
+    r"exceeded your current quota",
+    r"quota[ _-]?exceeded",
+    r"resource[ _-]?exhausted",
+    r"rate[ _-]?limit",
+    r"too many requests",
+    r"payment required",
+    r"billing",
+    r"\b402\b",
+    r"\b429\b",
+    r"provider.*(?:unavailable|overloaded|error)",
+    r"model.*(?:not found|unavailable|deprecated)",
+    r"usage limit",
+    r"free limit",
+    r"used today'?s free messages",
+    r"upgrade to opencode go",
+    r"daily (?:message )?limit",
+    r"message limit",
+]
+OPENCODE_POOL_RE = re.compile(r"used today'?s free messages|upgrade to opencode go", re.IGNORECASE)
+FAILOVER_RE = re.compile("|".join(FAILOVER_PATTERNS), re.IGNORECASE)
+
+NON_CODING_EXCLUDE_RE = re.compile(r"lyria|whisper|tts|audio|music|image-gen|diffusion", re.IGNORECASE)
+CODING_BOOST_RE = re.compile(
+    r"coder|code|deepseek|qwen|flint|nemotron|devstral|starcoder|codellama|gemma|muse|toolcall|free",
+    re.IGNORECASE,
+)
+
+
+def load_json(path: Path, default: Any) -> Any:
+    try:
+        if path.exists():
+            return json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        pass
+    return default
+
+
+def save_json(path: Path, data: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    tmp.replace(path)
+
+
+def has_openrouter_auth() -> bool:
+    if os.environ.get("OPENROUTER_API_KEY"):
+        return True
+    for p in [
+        Path.home() / ".ori" / "credentials.json",
+        Path.home() / ".openrouter" / "credentials.json",
+    ]:
+        if p.is_file():
+            return True
+    auth_json = Path.home() / ".local" / "share" / "opencode" / "auth.json"
+    if auth_json.is_file():
+        try:
+            if "openrouter" in auth_json.read_text(encoding="utf-8", errors="ignore").lower():
+                return True
+        except Exception:
+            pass
+    return False
+
+
+def get_opencode_models() -> list[str]:
+    try:
+        proc = subprocess.run(
+            ["opencode", "models"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        if proc.returncode == 0:
+            return [line.strip() for line in proc.stdout.splitlines() if "/" in line]
+    except Exception:
+        pass
+    return []
+
+
+def fetch_openrouter_free_coding_models(timeout: int = 15) -> list[dict[str, Any]]:
+    req = urllib.request.Request(
+        OPENROUTER_MODELS_URL,
+        headers={"User-Agent": "opencode-auto/1.0"},
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        payload = json.loads(resp.read().decode("utf-8"))
+
+    ranked: list[tuple[int, str, dict[str, Any]]] = []
+    for m in payload.get("data", []):
+        mid = m.get("id", "")
+        if not mid or mid.startswith("~"):
+            continue
+        pricing = m.get("pricing") or {}
+        if str(pricing.get("prompt")) != "0" or str(pricing.get("completion")) != "0":
+            continue
+        name = m.get("name", "")
+        desc = m.get("description", "")
+        hay = f"{mid} {name} {desc}"
+        if NON_CODING_EXCLUDE_RE.search(hay):
+            continue
+
+        score = 0
+        if re.search(r"coder|code|deepseek|qwen|flint|devstral", hay, re.IGNORECASE):
+            score += 100
+        elif CODING_BOOST_RE.search(hay):
+            score += 50
+        if "ultra" in mid or "550b" in mid or "31b" in mid:
+            score += 20
+        if mid == "openrouter/free":
+            score += 10  # fallback free router at end of OpenRouter list
+        ctx = int(m.get("context_length") or 0)
+        score += min(ctx // 50000, 20)
+
+        ranked.append((score, mid, {"id": f"openrouter/{mid}", "raw_id": mid, "name": name, "ctx": ctx, "score": score}))
+
+    ranked.sort(key=lambda item: (-item[0], item[1]))
+    return [item[2] for item in ranked]
+
+
+def refresh_models(include_openrouter_live: bool = True) -> dict[str, Any]:
+    local_models = set(get_opencode_models())
+    ordered_local = [m for m in DEFAULT_OPENCODE_CODING_MODELS if not local_models or m in local_models]
+
+    for m in sorted(local_models):
+        if m.endswith("-free") and m not in ordered_local:
+            ordered_local.append(m)
+
+    or_models: list[dict[str, Any]] = []
+    or_error = None
+    if include_openrouter_live:
+        try:
+            or_models = fetch_openrouter_free_coding_models()
+        except Exception as exc:
+            or_error = str(exc)
+
+    combined = list(ordered_local)
+    or_ids = [m["id"] for m in or_models]
+    if has_openrouter_auth():
+        for mid in or_ids:
+            if mid not in combined:
+                combined.append(mid)
+
+    cache = {
+        "updated_at": int(time.time()),
+        "openrouter_auth_detected": has_openrouter_auth(),
+        "models": combined,
+        "opencode_coding_models": ordered_local,
+        "openrouter_free_models": or_models,
+        "openrouter_fetch_error": or_error,
+    }
+    save_json(MODELS_CACHE, cache)
+    return cache
+
+
+def get_model_chain(force_refresh: bool = False) -> list[str]:
+    cache = load_json(MODELS_CACHE, {})
+    age = time.time() - float(cache.get("updated_at", 0))
+    if force_refresh or not cache.get("models") or age > 6 * 3600:
+        cache = refresh_models(include_openrouter_live=True)
+    return list(cache.get("models") or DEFAULT_OPENCODE_CODING_MODELS)
+
+
+def load_cooldowns() -> dict[str, float]:
+    now = time.time()
+    raw = load_json(COOLDOWN_FILE, {})
+    return {k: float(v) for k, v in raw.items() if float(v) > now}
+
+
+def mark_cooldown(model: str, seconds: int = 3600) -> None:
+    cd = load_cooldowns()
+    cd[model] = time.time() + seconds
+    save_json(COOLDOWN_FILE, cd)
+
+
+def clear_cooldowns() -> None:
+    save_json(COOLDOWN_FILE, {})
+
+
+def pick_available_models(chain: list[str], start_after: str | None = None) -> list[str]:
+    cd = load_cooldowns()
+    ordered = list(chain)
+    if start_after and start_after in ordered:
+        idx = ordered.index(start_after)
+        ordered = ordered[idx + 1 :] + ordered[: idx + 1]
+    ready = [m for m in ordered if m not in cd]
+    if not ready:
+        ready = sorted(ordered, key=lambda m: cd.get(m, 0))
+    return ready
+
+
+def set_opencode_default_model(model: str) -> None:
+    for path in (OPENCODE_CFG, OPENCODE_DOT_CFG):
+        cfg = load_json(path, {})
+        if not isinstance(cfg, dict):
+            cfg = {}
+        cfg["model"] = model
+        save_json(path, cfg)
+    try:
+        subprocess.run(["opencode", "reload"], capture_output=True, timeout=5)
+    except Exception:
+        pass
+
+
+def get_opencode_default_model() -> str | None:
+    for path in (OPENCODE_DOT_CFG, OPENCODE_CFG):
+        cfg = load_json(path, {})
+        if isinstance(cfg, dict) and cfg.get("model"):
+            return cfg.get("model")
+    return None
+
+
+def looks_like_credit_or_limit_error(text: str) -> bool:
+    return bool(FAILOVER_RE.search(text or ""))
+
+
+def build_run_cmd(model: str, extra_flags: list[str], prompt_args: list[str]) -> list[str]:
+    if model.startswith("openrouter/") and shutil.which("ori") and not os.environ.get("OPENROUTER_API_KEY"):
+        raw_model = model[len("openrouter/"):]
+        return ["ori", "opencode", "--model", raw_model, "run", *extra_flags, *prompt_args]
+    return ["opencode", "run", "-m", model, *extra_flags, *prompt_args]
+
+
+def build_tui_cmd(model: str, opencode_args: list[str]) -> list[str]:
+    if model.startswith("openrouter/") and shutil.which("ori") and not os.environ.get("OPENROUTER_API_KEY"):
+        raw_model = model[len("openrouter/"):]
+        return ["ori", "opencode", "--model", raw_model, *opencode_args]
+    args = list(opencode_args)
+    if "--standalone" not in args and "--server" not in args:
+        args.append("--standalone")
+    return ["opencode", *args]
+
+
+def build_tui_env(model: str) -> dict[str, str]:
+    env = os.environ.copy()
+    if not model.startswith("openrouter/"):
+        env["OPENCODE_CONFIG_CONTENT"] = json.dumps({"model": model})
+    return env
+
+
+def run_prompt_with_failover(prompt_args: list[str], extra_flags: list[str], cooldown_sec: int) -> int:
+    chain = get_model_chain()
+    current = get_opencode_default_model()
+    tried: set[str] = set()
+    i = 0
+
+    while True:
+        remaining = [m for m in pick_available_models(chain) if m not in tried]
+        if i == 0 and current and current in remaining:
+            remaining.remove(current)
+            remaining.insert(0, current)
+        if not remaining:
+            break
+        model = remaining[0]
+        tried.add(model)
+        i += 1
+        print(f"[opencode-auto] Using coding model ({i}/{len(chain)}): {model}", file=sys.stderr)
+        cmd = build_run_cmd(model, extra_flags, prompt_args)
+
+        captured: list[str] = []
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            bufsize=1,
+        )
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            sys.stdout.write(line)
+            sys.stdout.flush()
+            captured.append(line)
+        rc = proc.wait()
+        output = "".join(captured)
+
+        if rc == 0 and not looks_like_credit_or_limit_error(output):
+            set_opencode_default_model(model)
+            return 0
+
+        if looks_like_credit_or_limit_error(output):
+            print(
+                f"\n[opencode-auto] Model {model} hit credit/quota/rate limit -> switching to next coding model...",
+                file=sys.stderr,
+            )
+            if model.startswith("opencode/") and OPENCODE_POOL_RE.search(output):
+                for cm in chain:
+                    if cm.startswith("opencode/"):
+                        mark_cooldown(cm, seconds=max(cooldown_sec, 43200))
+                print("[opencode-auto] OpenCode daily free pool exhausted -> jumping to OpenRouter / Google models.", file=sys.stderr)
+            else:
+                mark_cooldown(model, seconds=cooldown_sec)
+            continue
+
+        if rc != 0:
+            print(
+                f"\n[opencode-auto] Model {model} failed (exit {rc}) -> trying next coding model...",
+                file=sys.stderr,
+            )
+            mark_cooldown(model, seconds=min(cooldown_sec, 600))
+            continue
+
+        return rc
+
+    print("[opencode-auto] All coding models in chain exhausted or failed.", file=sys.stderr)
+    return 1
+
+
+def launch_tui_with_auto_rotate(opencode_args: list[str], cooldown_sec: int) -> int:
+    """Launch interactive OpenCode; if it exits after a credit/quota error, rotate model and continue."""
+    chain = get_model_chain()
+    tried: set[str] = set()
+    args = list(opencode_args)
+
+    while True:
+        remaining = [m for m in pick_available_models(chain) if m not in tried]
+        if not remaining:
+            print("[opencode-auto] All coding models in chain hit limits during TUI session.", file=sys.stderr)
+            return 1
+        model = remaining[0]
+        tried.add(model)
+        set_opencode_default_model(model)
+        print(f"[opencode-auto] Active coding model: {model}", file=sys.stderr)
+        start_ts = time.time()
+        rc = subprocess.call(build_tui_cmd(model, args), env=build_tui_env(model))
+
+        log_dir = Path.home() / ".local" / "share" / "opencode" / "log"
+        hit_limit = False
+        if log_dir.exists():
+            for log_file in sorted(log_dir.glob("*.log"), key=lambda p: p.stat().st_mtime, reverse=True)[:2]:
+                if log_file.stat().st_mtime >= start_ts - 2:
+                    tail = log_file.read_text(encoding="utf-8", errors="ignore")[-8000:]
+                    if looks_like_credit_or_limit_error(tail):
+                        hit_limit = True
+                        break
+
+        if hit_limit:
+            print(f"[opencode-auto] Detected credit/limit exhaustion on {model}; rotating & continuing...", file=sys.stderr)
+            if model.startswith("opencode/"):
+                for cm in chain:
+                    if cm.startswith("opencode/"):
+                        mark_cooldown(cm, seconds=max(cooldown_sec, 43200))
+                        tried.add(cm)
+            else:
+                mark_cooldown(model, seconds=cooldown_sec)
+            if "--continue" not in args and "-c" not in args:
+                args = ["--continue", *args]
+            continue
+        return rc
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        prog="opencode-auto",
+        description="Auto-switch OpenCode between free coding models when credits/quotas run out.",
+    )
+    parser.add_argument("--refresh", action="store_true", help="Refresh free coding models from OpenRouter & OpenCode")
+    parser.add_argument("--list", action="store_true", help="List coding model chain, OpenRouter free models, and cooldowns")
+    parser.add_argument("--next", action="store_true", help="Mark current default model on cooldown and switch to next coding model")
+    parser.add_argument("--sync", action="store_true", help="Set OpenCode config to top healthy coding model")
+    parser.add_argument("--reset", action="store_true", help="Clear all model cooldowns")
+    parser.add_argument("--tui", action="store_true", help="Launch interactive OpenCode TUI with auto-rotation on credit errors")
+    parser.add_argument("--auto", action="store_true", help="Pass --auto to `opencode run`")
+    parser.add_argument("--continue", "-c", dest="cont", action="store_true", help="Pass --continue to `opencode run`")
+    parser.add_argument("--cooldown", type=int, default=3600, help="Cooldown seconds for exhausted models (default: 3600)")
+    parser.add_argument("prompt", nargs="*", help="Prompt to run with automatic coding-model failover")
+    args, unknown = parser.parse_known_args()
+
+    if not shutil.which("opencode"):
+        print("ERROR: `opencode` binary not found on PATH.", file=sys.stderr)
+        return 1
+
+    if args.reset:
+        clear_cooldowns()
+        print("Cleared all model cooldowns.")
+
+    if args.refresh:
+        cache = refresh_models(include_openrouter_live=True)
+        print(f"Refreshed {len(cache['opencode_coding_models'])} OpenCode coding models and "
+              f"{len(cache['openrouter_free_models'])} OpenRouter free models.")
+        if not cache["openrouter_auth_detected"]:
+            print("Note: Set OPENROUTER_API_KEY (or run `ori login`) to activate openrouter/* models.")
+
+    chain = get_model_chain()
+
+    if args.next:
+        cur = get_opencode_default_model()
+        if cur:
+            mark_cooldown(cur, seconds=args.cooldown)
+        nxt = pick_available_models(chain, start_after=cur)[0]
+        set_opencode_default_model(nxt)
+        print(f"Switched active OpenCode model: {cur or '(unset)'} -> {nxt}")
+        return 0
+
+    if args.sync:
+        top = pick_available_models(chain)[0]
+        set_opencode_default_model(top)
+        print(f"Synced OpenCode default model -> {top}")
+        return 0
+
+    if args.list:
+        cache = load_json(MODELS_CACHE, {})
+        cd = load_cooldowns()
+        now = time.time()
+        cur = get_opencode_default_model()
+        print(f"Active OpenCode default ({OPENCODE_DOT_CFG}): {cur or '(unset)'}")
+        print(f"OpenRouter auth detected: {has_openrouter_auth()}")
+        print("\nActive Coding Failover Chain:")
+        for idx, m in enumerate(chain, 1):
+            rem = int(cd[m] - now) if m in cd else 0
+            tag = f" [COOLDOWN {rem}s]" if rem > 0 else (" [ACTIVE]" if m == cur else "")
+            print(f"  {idx:2d}. {m}{tag}")
+        or_models = cache.get("openrouter_free_models") or []
+        if or_models:
+            print(f"\nLive OpenRouter Free Coding Models ({len(or_models)}):")
+            for m in or_models:
+                print(f"  - {m['id']} (ctx={m['ctx']}, score={m['score']}) — {m['name']}")
+        return 0
+
+    if args.tui:
+        return launch_tui_with_auto_rotate(unknown, args.cooldown)
+
+    if args.prompt:
+        extra = list(unknown)
+        if args.auto:
+            extra.append("--auto")
+        if args.cont:
+            extra.append("--continue")
+        return run_prompt_with_failover(args.prompt, extra, args.cooldown)
+
+    if not (args.refresh or args.reset):
+        parser.print_help()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
