@@ -1,0 +1,429 @@
+#!/usr/bin/env python3
+"""
+aider-auto: Automatic free-model failover for Aider (mirrors opencode-auto).
+
+Chain order (only providers that are actually usable are included):
+  1. Freebuff credits via the local Freebuff Endpoint gateway
+     (http://127.0.0.1:8090/v1, OpenAI-compatible; needs `freebuff login`)
+  2. OpenRouter `:free` coding models (needs OPENROUTER_API_KEY in env/vault)
+  3. Google Gemini / Gemma direct (GEMINI_API_KEY / GOOGLE_API_KEY)
+  4. Local proxies when running: LiteLLM (4000), OmniRoute (20128), FreeLLMAPI (3001)
+
+On credit/quota/rate-limit errors the model is put on cooldown and the next
+one in the chain is tried. The last model that worked is written to
+~/.aider.conf.yml so plain `aider` starts there too.
+
+Usage:
+  aider-auto --list                 Show chain + cooldowns
+  aider-auto --next                 Cooldown current model, switch to next
+  aider-auto --sync                 Write conf to top healthy model
+  aider-auto --reset                Clear all aider cooldowns
+  aider-auto --prompt "..." [args]  Non-interactive run with failover
+  aider-auto [aider args...]        Interactive TUI on top healthy model,
+                                    or failover run if --message/-m passed
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+HOME = Path.home()
+AIDER_CONF = HOME / ".aider.conf.yml"
+STATE_DIR = HOME / ".local" / "state" / "opencode"
+COOLDOWN_FILE = STATE_DIR / "aider-cooldowns.json"
+PROXY_LOG_DIR = STATE_DIR / "proxy-logs"
+FREEBUFF_DIR = HOME / ".local" / "share" / "opencode-auto" / "freebuff-endpoint"
+FREEBUFF_CREDENTIALS = HOME / ".config" / "manicode" / "credentials.json"
+FREEBUFF_PORT = 8090
+FREEBUFF_MODELS = [
+    "deepseek/deepseek-v4-flash-fast",
+    "mimo/mimo-v2.5",
+    "deepseek/deepseek-v4.1-flash",
+    "z-ai/glm-5.3-flash",
+    "minimax/minimax-m3",
+]
+GEMINI_MODELS = ["gemini-flash-latest", "gemma-4-31b-it", "gemma-4-26b-a4b-it", "gemini-flash-lite-latest"]
+OPENROUTER_FALLBACK = [
+    "recursive/flint-v1.1:free",
+    "nvidia/nemotron-3.5-super-vl:free",
+    "google/gemma-4-31b-it:free",
+    "meta/muse-ember-1.1:free",
+    "nvidia/nemotron-3.5-lightning:free",
+    "openrouter/free",
+]
+
+FAILOVER_RE = re.compile(
+    "|".join([
+        r"out of credits", r"insufficient[ _-]?credits", r"insufficient[ _-]?quota",
+        r"credit[s]? (?:exhausted|exceeded|limit|balance)", r"exceeded your current quota",
+        r"quota[ _-]?exceeded", r"resource[ _-]?exhausted", r"rate[ _-]?limit",
+        r"too many requests", r"payment required", r"billing", r"\b402\b", r"\b429\b",
+        r"provider.*(?:unavailable|overloaded|error)", r"model.*(?:not found|unavailable|deprecated)",
+        r"usage limit", r"free limit", r"daily (?:message )?limit", r"message limit",
+        r"high demand", r"service unavailable", r"no longer available",
+        r"econnrefused", r"connection refused",
+    ]),
+    re.IGNORECASE,
+)
+
+
+def load_json(path: Path, default: Any) -> Any:
+    try:
+        if path.exists():
+            return json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        pass
+    return default
+
+
+def save_json(path: Path, data: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    tmp.replace(path)
+
+
+def is_port_open(port: int) -> bool:
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=0.4):
+            return True
+    except OSError:
+        return False
+
+
+def load_opencode_auto():
+    """Reuse opencode-auto's vault so keys are shared. Returns module or None."""
+    import importlib.machinery
+    import importlib.util
+
+    for candidate in (HOME / ".local" / "bin" / "opencode-auto", HOME / "opencode-auto" / "bin" / "opencode-auto"):
+        if candidate.is_file():
+            try:
+                loader = importlib.machinery.SourceFileLoader("opencode_auto", str(candidate))
+                spec = importlib.util.spec_from_loader("opencode_auto", loader)
+                module = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(module)
+                return module
+            except Exception:
+                continue
+    return None
+
+
+def collect_creds() -> dict[str, str]:
+    creds: dict[str, str] = {}
+    module = load_opencode_auto()
+    if module is not None:
+        try:
+            creds = module.collect_existing_credentials()
+        except Exception:
+            creds = {}
+    for name in ("OPENROUTER_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY"):
+        if not creds.get(name) and os.environ.get(name, "").strip():
+            creds[name] = os.environ[name].strip()
+    return creds
+
+
+def ensure_freebuff_gateway() -> bool:
+    if is_port_open(FREEBUFF_PORT):
+        return True
+    if not FREEBUFF_CREDENTIALS.is_file():
+        return False
+    if not (FREEBUFF_DIR / "src" / "server.js").exists() or not shutil.which("node"):
+        return False
+    PROXY_LOG_DIR.mkdir(parents=True, exist_ok=True)
+    log_f = open(PROXY_LOG_DIR / "freebuff.log", "ab")
+    env = os.environ.copy()
+    env["LISTEN_ADDR"] = f"127.0.0.1:{FREEBUFF_PORT}"
+    subprocess.Popen(
+        ["node", "src/server.js"],
+        cwd=str(FREEBUFF_DIR),
+        stdout=log_f,
+        stderr=subprocess.STDOUT,
+        env=env,
+        start_new_session=True,
+    )
+    for _ in range(40):
+        if is_port_open(FREEBUFF_PORT):
+            return True
+        time.sleep(0.5)
+    return is_port_open(FREEBUFF_PORT)
+
+
+def fetch_openrouter_free(creds: dict[str, str]) -> list[str]:
+    try:
+        req = urllib.request.Request(
+            "https://openrouter.ai/api/v1/models",
+            headers={"Authorization": f"Bearer {creds['OPENROUTER_API_KEY']}"} if creds.get("OPENROUTER_API_KEY") else {},
+        )
+        with urllib.request.urlopen(req, timeout=12) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        boost = re.compile(r"coder|code|deepseek|qwen|flint|nemotron|gemma|muse|toolcall|free", re.I)
+        ranked = []
+        for m in data.get("data", []):
+            mid = m.get("id", "")
+            if not mid.endswith(":free") and mid != "openrouter/free":
+                continue
+            score = (50 if boost.search(mid) else 0) + min(int(m.get("context_length") or 0) // 50000, 20)
+            ranked.append((-score, mid))
+        ranked.sort()
+        ids = [mid for _, mid in ranked[:6]]
+        return ids or OPENROUTER_FALLBACK
+    except Exception:
+        return OPENROUTER_FALLBACK
+
+
+def build_chain(creds: dict[str, str]) -> list[dict[str, Any]]:
+    chain: list[dict[str, Any]] = []
+    seen: set[tuple[str, str]] = set()
+
+    def add(label: str, aider_model: str, env_extra: dict[str, str]) -> None:
+        key = (aider_model, env_extra.get("OPENAI_API_BASE", ""))
+        if key not in seen:
+            seen.add(key)
+            chain.append({"label": label, "model": aider_model, "env": env_extra})
+
+    # 1. Freebuff credits via local gateway
+    if ensure_freebuff_gateway():
+        for mid in FREEBUFF_MODELS:
+            add("freebuff", f"openai/{mid}", {
+                "OPENAI_API_BASE": f"http://127.0.0.1:{FREEBUFF_PORT}/v1",
+                "OPENAI_API_KEY": "none",
+            })
+
+    # 2. OpenRouter free models (key required; ori keyring creds are not usable here)
+    if creds.get("OPENROUTER_API_KEY"):
+        for mid in fetch_openrouter_free(creds):
+            add("openrouter", f"openrouter/{mid}", {"OPENROUTER_API_KEY": creds["OPENROUTER_API_KEY"]})
+
+    # 3. Gemini / Gemma direct
+    gemini_key = creds.get("GEMINI_API_KEY") or creds.get("GOOGLE_API_KEY")
+    if gemini_key:
+        for mid in GEMINI_MODELS:
+            add("gemini", f"gemini/{mid}", {"GEMINI_API_KEY": gemini_key, "GOOGLE_API_KEY": gemini_key})
+
+    # 4. Local proxies, if running (managed by opencode-auto --start-proxies)
+    if is_port_open(4000):
+        add("litellm", "openai/coding-auto", {
+            "OPENAI_API_BASE": "http://127.0.0.1:4000/v1", "OPENAI_API_KEY": "sk-opencode-auto-local"})
+    if is_port_open(20128):
+        add("omniroute", "openai/auto:smart", {
+            "OPENAI_API_BASE": "http://127.0.0.1:20128/v1", "OPENAI_API_KEY": "omniroute-local"})
+    if is_port_open(3001):
+        add("freellmapi", "openai/auto:smart", {
+            "OPENAI_API_BASE": "http://127.0.0.1:3001/v1", "OPENAI_API_KEY": "freellmapi-local"})
+
+    return chain
+
+
+def load_cooldowns() -> dict[str, float]:
+    raw = load_json(COOLDOWN_FILE, {})
+    return {str(k): float(v) for k, v in raw.items() if isinstance(v, (int, float))} if isinstance(raw, dict) else {}
+
+
+def mark_cooldown(aider_model: str, seconds: int) -> None:
+    cd = load_cooldowns()
+    cd[aider_model] = time.time() + seconds
+    save_json(COOLDOWN_FILE, cd)
+
+
+def key_of(entry: dict[str, Any]) -> str:
+    return entry["model"] + "|" + entry["env"].get("OPENAI_API_BASE", "")
+
+
+def pick_available(chain: list[dict[str, Any]], start_after_key: str | None = None) -> list[dict[str, Any]]:
+    cd = load_cooldowns()
+    now = time.time()
+    ordered = list(chain)
+    if start_after_key:
+        keys = [key_of(e) for e in ordered]
+        if start_after_key in keys:
+            idx = keys.index(start_after_key)
+            ordered = ordered[idx + 1:] + ordered[:idx + 1]
+    return [e for e in ordered if cd.get(key_of(e), 0) <= now] or sorted(ordered, key=lambda e: cd.get(key_of(e), 0))
+
+
+def current_model() -> str:
+    if AIDER_CONF.is_file():
+        for line in AIDER_CONF.read_text(encoding="utf-8", errors="ignore").splitlines():
+            s = line.strip()
+            if s.startswith("model:"):
+                return s.split(":", 1)[1].strip().strip("'\"")
+    return ""
+
+
+def sync_conf(entry: dict[str, Any]) -> None:
+    lines = [
+        "# Managed by aider-auto (mirrors opencode-auto). Edit via `aider-auto --next`.",
+        f"model: {entry['model']}",
+    ]
+    base = entry["env"].get("OPENAI_API_BASE")
+    if base:
+        lines.append(f"openai-api-base: {base}")
+        lines.append(f"openai-api-key: {entry['env'].get('OPENAI_API_KEY', 'none')}")
+    AIDER_CONF.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def strip_model(passthrough: list[str]) -> list[str]:
+    out: list[str] = []
+    skip_next = False
+    for i, a in enumerate(passthrough):
+        if skip_next:
+            skip_next = False
+            continue
+        if a in ("--model", "-m") and not a == "-m":
+            skip_next = True
+            continue
+        if a.startswith("--model="):
+            continue
+        out.append(a)
+    return out
+
+
+def looks_like_credit_error(text: str) -> bool:
+    return bool(FAILOVER_RE.search(text or ""))
+
+
+def run_failover(chain: list[dict[str, Any]], passthrough: list[str], creds: dict[str, str], cooldown_sec: int) -> int:
+    passthrough = strip_model(passthrough)
+    ready = pick_available(chain)
+    print(f"[aider-auto] Chain: {' -> '.join(e['model'] for e in ready)}", file=sys.stderr)
+    for i, entry in enumerate(ready, 1):
+        print(f"[aider-auto] Using model ({i}/{len(ready)}): {entry['model']} [{entry['label']}]", file=sys.stderr)
+        env = os.environ.copy()
+        env.update({k: v for k, v in creds.items() if v})
+        env.update(entry["env"])
+        cmd = ["aider", "--model", entry["model"], *passthrough]
+        captured: list[str] = []
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1, env=env)
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            sys.stdout.write(line)
+            sys.stdout.flush()
+            captured.append(line)
+        rc = proc.wait()
+        output = "".join(captured)
+        if rc == 0 and not looks_like_credit_error(output):
+            sync_conf(entry)
+            print(f"[aider-auto] OK with {entry['model']} -> wrote {AIDER_CONF}", file=sys.stderr)
+            return 0
+        if looks_like_credit_error(output):
+            print(f"\n[aider-auto] {entry['model']} hit credit/quota/rate limit -> switching to next...", file=sys.stderr)
+            mark_cooldown(key_of(entry), cooldown_sec)
+            continue
+        if rc != 0:
+            print(f"\n[aider-auto] {entry['model']} failed (exit {rc}) -> trying next...", file=sys.stderr)
+            mark_cooldown(key_of(entry), min(cooldown_sec, 600))
+            continue
+        return rc
+    print("[aider-auto] All models in chain exhausted or failed.", file=sys.stderr)
+    return 1
+
+
+def main() -> int:
+    argv = sys.argv[1:]
+    passthrough: list[str] = []
+    prompt: str | None = None
+    cooldown_sec = 3600
+    mode: str | None = None
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a in ("--list", "--next", "--sync", "--reset") and mode is None and not passthrough:
+            mode = a[2:]
+        elif a == "--cooldown" and i + 1 < len(argv):
+            cooldown_sec = int(argv[i + 1]); i += 1
+        elif a == "--prompt" and i + 1 < len(argv):
+            prompt = argv[i + 1]; i += 1
+        else:
+            passthrough.append(a)
+        i += 1
+
+    if not shutil.which("aider"):
+        print("ERROR: `aider` binary not found on PATH.", file=sys.stderr)
+        return 1
+
+    creds = collect_creds()
+    chain = build_chain(creds)
+
+    if mode == "reset":
+        save_json(COOLDOWN_FILE, {})
+        print("Cleared all aider cooldowns.")
+        return 0
+
+    if mode in ("list", "next", "sync") or (mode is None and not passthrough and prompt is None):
+        cd = load_cooldowns()
+        now = time.time()
+        cur = current_model()
+        print(f"Active aider model ({AIDER_CONF}): {cur or '(unset)'}")
+        print(f"Freebuff signed in: {'YES' if FREEBUFF_CREDENTIALS.is_file() else 'NO (run `freebuff login`)'} | "
+              f"gateway :{FREEBUFF_PORT}: {'UP' if is_port_open(FREEBUFF_PORT) else 'stopped'}")
+        print(f"OpenRouter key: {'YES' if creds.get('OPENROUTER_API_KEY') else 'no'} | "
+              f"Gemini key: {'YES' if (creds.get('GEMINI_API_KEY') or creds.get('GOOGLE_API_KEY')) else 'no'}")
+        if not chain:
+            print("\nNo usable providers. Add a Gemini key (already in .bashrc), run `freebuff login`, "
+                  "or store OPENROUTER_API_KEY via `opencode-auto --login`.", file=sys.stderr)
+            return 1
+        print("\nAider Failover Chain:")
+        for idx, e in enumerate(chain, 1):
+            rem = int(cd.get(key_of(e), 0) - now)
+            tag = f" [COOLDOWN {rem}s]" if rem > 0 else (" [ACTIVE]" if e["model"] == cur else "")
+            print(f"  {idx:2d}. {e['model']}  ({e['label']}){tag}")
+        if mode == "list":
+            return 0
+        if mode == "next":
+            cur_key = next((key_of(e) for e in chain if e["model"] == cur), None)
+            if cur_key:
+                mark_cooldown(cur_key, cooldown_sec)
+            nxt = pick_available(chain, start_after_key=cur_key)[0]
+            sync_conf(nxt)
+            print(f"\nSwitched aider model: {cur or '(unset)'} -> {nxt['model']}")
+            return 0
+        if mode == "sync":
+            top = pick_available(chain)[0]
+            sync_conf(top)
+            print(f"\nSynced aider default model -> {top['model']}")
+            return 0
+        mode = "tui"
+
+    if not chain:
+        print("[aider-auto] No usable providers (see --list).", file=sys.stderr)
+        return 1
+
+    if prompt is not None:
+        passthrough = ["--message", prompt, *passthrough]
+
+    non_interactive = any(a in ("--message", "-m", "--message-file", "-f") or a.startswith("--message=") for a in passthrough)
+    if non_interactive:
+        return run_failover(chain, passthrough, creds, cooldown_sec)
+
+    # Interactive: launch TUI on top healthy model (user can /model inside aider,
+    # or rerun with --next to rotate the default).
+    top = pick_available(chain)[0]
+    printable = [e["model"] for e in pick_available(chain)]
+    print(f"[aider-auto] Active aider model: {top['model']}", file=sys.stderr)
+    print(f"[aider-auto] Failover chain: {' -> '.join(printable)}", file=sys.stderr)
+    print("[aider-auto] Tip: `aider-auto --next` rotates the default model when credits run out.", file=sys.stderr)
+    sync_conf(top)
+    env = os.environ.copy()
+    env.update({k: v for k, v in creds.items() if v})
+    env.update(top["env"])
+    if any(a == "--model" or a.startswith("--model=") for a in passthrough):
+        cmd = ["aider", *passthrough]
+    else:
+        cmd = ["aider", "--model", top["model"], *passthrough]
+    return subprocess.call(cmd, env=env)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

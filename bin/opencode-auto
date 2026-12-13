@@ -50,12 +50,15 @@ LITELLM_CFG = CONFIG_DIR / "litellm_config.yaml"
 
 OMNIROUTE_DIR = SHARE_DIR / "omniroute"
 FREELLMAPI_DIR = SHARE_DIR / "freellmapi"
+FREEBUFF_DIR = SHARE_DIR / "freebuff-endpoint"
 PROXY_LOG_DIR = STATE_DIR / "proxy-logs"
 PROXY_PID_FILE = STATE_DIR / "proxies.json"
 
 OPENROUTER_MODELS_URL = "https://openrouter.ai/api/v1/models"
 ORI_RELEASE_URL = "https://github.com/OpenRouterLabs/ori-releases/releases/download/cli-0.18.5-eeae653/ori-linux-x64"
 FREELLMAPI_REPO = "https://github.com/tashfeenahmed/freellmapi.git"
+FREEBUFF_REPO = "https://github.com/lonewolfmasanaga/freebuff-endpoint.git"
+FREEBUFF_CREDENTIALS = Path.home() / ".config" / "manicode" / "credentials.json"
 
 DEFAULT_OPENCODE_CODING_MODELS = [
     "opencode/deepseek-v4.1-flash-free",
@@ -98,6 +101,20 @@ SIDE_PROXY_SPECS: dict[str, dict[str, Any]] = {
         "key_name": "LITELLM_MASTER_KEY",
         "default_key": "sk-opencode-auto-local",
         "models": ["litellm/coding-auto"],
+    },
+    "freebuff": {
+        "name": "Freebuff",
+        "port": 8090,
+        "base_url": "http://127.0.0.1:8090/v1",
+        "key_name": "FREEBUFF_API_KEY",
+        "default_key": "none",
+        "models": [
+            "freebuff/deepseek/deepseek-v4-flash-fast",
+            "freebuff/mimo/mimo-v2.5",
+            "freebuff/deepseek/deepseek-v4.1-flash",
+            "freebuff/z-ai/glm-5.3-flash",
+            "freebuff/minimax/minimax-m3",
+        ],
     },
 }
 
@@ -293,6 +310,7 @@ def collect_existing_credentials(vault: dict[str, str] | None = None) -> dict[st
         "GEMINI_API_KEY",
         "OMNIROUTE_API_KEY",
         "FREELLMAPI_API_KEY",
+        "FREEBUFF_API_KEY",
         "LITELLM_MASTER_KEY",
         *[spec["env"] for spec in DIRECT_SIDE_PROVIDERS.values()],
     ]
@@ -355,6 +373,17 @@ def sync_side_configs(creds: dict[str, str]) -> list[str]:
             "model_name": "coding-auto",
             "litellm_params": {"model": "openrouter/recursive/flint-v1.1:free", "api_key": "os.environ/OPENROUTER_API_KEY"},
         })
+
+    if FREEBUFF_CREDENTIALS.is_file() and (FREEBUFF_DIR / "package.json").exists():
+        model_list.append({
+            "model_name": "coding-auto",
+            "litellm_params": {
+                "model": "openai/mimo/mimo-v2.5",
+                "api_base": "http://127.0.0.1:8090/v1",
+                "api_key": "none",
+            },
+        })
+        fallbacks.append("freebuff/mimo/mimo-v2.5")
 
     master_key = creds.get("LITELLM_MASTER_KEY") or SIDE_PROXY_SPECS["litellm"]["default_key"]
     litellm_doc = {
@@ -489,6 +518,8 @@ def scan_laptop() -> dict[str, Any]:
         "omniroute_bin": find_omniroute_bin(),
         "litellm_bin": find_litellm_bin(),
         "freellmapi_dir": str(FREELLMAPI_DIR) if (FREELLMAPI_DIR / "docker-compose.yml").exists() or (FREELLMAPI_DIR / "package.json").exists() else None,
+        "freebuff_dir": str(FREEBUFF_DIR) if (FREEBUFF_DIR / "package.json").exists() else None,
+        "freebuff_signed_in": FREEBUFF_CREDENTIALS.is_file(),
         "running_proxies": {
             name: is_port_open(spec["port"])
             for name, spec in SIDE_PROXY_SPECS.items()
@@ -507,6 +538,7 @@ def print_scan_report() -> dict[str, Any]:
     print(f"  {'OmniRoute':12s}: {'installed (' + report['omniroute_bin'] + ')' if report['omniroute_bin'] else 'NOT installed'} | port 20128: {'UP' if report['running_proxies']['omniroute'] else 'stopped'}")
     print(f"  {'LiteLLM':12s}: {'installed (' + report['litellm_bin'] + ')' if report['litellm_bin'] else 'NOT installed'} | port 4000: {'UP' if report['running_proxies']['litellm'] else 'stopped'}")
     print(f"  {'FreeLLMAPI':12s}: {'cloned (' + report['freellmapi_dir'] + ')' if report['freellmapi_dir'] else 'NOT cloned'} | port 3001: {'UP' if report['running_proxies']['freellmapi'] else 'stopped'}")
+    print(f"  {'Freebuff':12s}: {'installed (' + report['freebuff_dir'] + ')' if report['freebuff_dir'] else 'NOT installed'} | port 8090: {'UP' if report['running_proxies']['freebuff'] else 'stopped'} | signed-in: {'YES' if report['freebuff_signed_in'] else 'NO (run `freebuff login`)'}")
     return report
 
 
@@ -561,6 +593,14 @@ def bootstrap_laptop() -> int:
         if FREELLMAPI_DIR.exists():
             shutil.rmtree(FREELLMAPI_DIR, ignore_errors=True)
         subprocess.call(["git", "clone", "--depth", "1", FREELLMAPI_REPO, str(FREELLMAPI_DIR)])
+
+    # 5. Freebuff endpoint gateway (OpenAI-compatible API over your freebuff credits)
+    if not report.get("freebuff_dir") and report["git"]:
+        print(f"[bootstrap] Cloning Freebuff Endpoint -> {FREEBUFF_DIR}...")
+        subprocess.call(["git", "clone", "--depth", "1", FREEBUFF_REPO, str(FREEBUFF_DIR)])
+        if (FREEBUFF_DIR / "package.json").exists() and report["npm"]:
+            print("[bootstrap] Installing Freebuff Endpoint dependencies...")
+            subprocess.call(["npm", "install", "--prefix", str(FREEBUFF_DIR)])
 
     creds = collect_existing_credentials()
     sync_side_configs(creds)
@@ -622,6 +662,30 @@ def start_proxies(which: str = "all") -> int:
                 print(f"[proxy] Started FreeLLMAPI via Docker (port={spec['port']})")
             else:
                 print("[proxy] FreeLLMAPI Docker daemon unavailable on this host; skipping.", file=sys.stderr)
+
+        elif name == "freebuff":
+            if not (FREEBUFF_DIR / "src" / "server.js").exists():
+                print("[proxy] Freebuff Endpoint not installed (run `opencode-auto --bootstrap`).", file=sys.stderr)
+                continue
+            if not FREEBUFF_CREDENTIALS.is_file():
+                print("[proxy] Freebuff not signed in (run `freebuff login` in a terminal, then retry).", file=sys.stderr)
+                continue
+            if not shutil.which("node"):
+                print("[proxy] Node.js missing; cannot start Freebuff Endpoint.", file=sys.stderr)
+                continue
+            log_f = open(PROXY_LOG_DIR / "freebuff.log", "ab")
+            gw_env = dict(env)
+            gw_env["LISTEN_ADDR"] = "127.0.0.1:8090"
+            proc = subprocess.Popen(
+                ["node", "src/server.js"],
+                cwd=str(FREEBUFF_DIR),
+                stdout=log_f,
+                stderr=subprocess.STDOUT,
+                env=gw_env,
+                start_new_session=True,
+            )
+            pids["freebuff"] = proc.pid
+            print(f"[proxy] Started Freebuff Endpoint (pid={proc.pid}, port={spec['port']})")
 
     save_json(PROXY_PID_FILE, pids)
     return 0
