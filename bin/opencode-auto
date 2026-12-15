@@ -506,6 +506,8 @@ def scan_laptop() -> dict[str, Any]:
 
     return {
         "opencode": shutil.which("opencode"),
+        "aider": shutil.which("aider"),
+        "aider_auto": str(BIN_DIR / "aider-auto") if (BIN_DIR / "aider-auto").exists() else shutil.which("aider-auto"),
         "ori": shutil.which("ori"),
         "python3": shutil.which("python3"),
         "node": shutil.which("node"),
@@ -530,10 +532,11 @@ def scan_laptop() -> dict[str, Any]:
 def print_scan_report() -> dict[str, Any]:
     report = scan_laptop()
     print("=== Laptop Dependency & Side-Source Scan ===")
-    for key in ("opencode", "ori", "python3", "node", "npm", "uv", "git", "gh", "docker"):
+    for key in ("opencode", "aider", "ori", "python3", "node", "npm", "uv", "git", "gh", "docker"):
         val = report[key]
         print(f"  {key:12s}: {'OK (' + val + ')' if val else 'MISSING'}")
     print(f"  {'docker_up':12s}: {'YES' if report['docker_running'] else 'NO (Docker daemon unavailable)'}")
+    print(f"  {'aider-auto':12s}: {'OK (' + report['aider_auto'] + ')' if report['aider_auto'] else 'MISSING (run ./install.sh)'}")
     print("\nSide-Source Proxies:")
     print(f"  {'OmniRoute':12s}: {'installed (' + report['omniroute_bin'] + ')' if report['omniroute_bin'] else 'NOT installed'} | port 20128: {'UP' if report['running_proxies']['omniroute'] else 'stopped'}")
     print(f"  {'LiteLLM':12s}: {'installed (' + report['litellm_bin'] + ')' if report['litellm_bin'] else 'NOT installed'} | port 4000: {'UP' if report['running_proxies']['litellm'] else 'stopped'}")
@@ -547,6 +550,15 @@ def bootstrap_laptop() -> int:
     BIN_DIR.mkdir(parents=True, exist_ok=True)
     SHARE_DIR.mkdir(parents=True, exist_ok=True)
     print("\n=== Bootstrapping Missing Side Sources ===")
+
+    # 0. Aider CLI (used by the bundled `aider-auto` failover wrapper)
+    if not report["aider"]:
+        print("[bootstrap] Installing Aider CLI (curl https://aider.chat/install.sh | sh)...")
+        try:
+            rc = subprocess.call(["bash", "-c", "curl -LsSf https://aider.chat/install.sh | sh"])
+            print(f"[bootstrap] Aider install finished (exit {rc}); verify with `aider --version`.")
+        except Exception as exc:
+            print(f"[bootstrap] Aider install failed: {exc}", file=sys.stderr)
 
     # 1. Ori CLI
     if not report["ori"]:

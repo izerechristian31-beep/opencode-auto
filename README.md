@@ -41,6 +41,7 @@ opencode-auto "fix the bug in app.py"    # Run prompt with automatic failover
 ```
 
 ## Aider (`aider-auto`)
+Install Aider with `opencode-auto --bootstrap` (runs the official `https://aider.chat/install.sh` installer when `aider` is missing; `--scan` reports `aider`/`aider-auto` status), or manually: `curl -LsSf https://aider.chat/install.sh | sh`.
 `aider-auto` mirrors the same failover for [Aider](https://aider.chat): Freebuff credits (via the local gateway) → OpenRouter `:free` (if `OPENROUTER_API_KEY` is in env/vault) → Gemini/Gemma → local LiteLLM/OmniRoute/FreeLLMAPI when running. On credit/quota/429 errors it cools the model down and retries the next; the last working model is written to `~/.aider.conf.yml` so plain `aider` starts there.
 ```bash
 aider-auto --list        # Inspect aider chain, providers & cooldowns
